@@ -1,0 +1,477 @@
+module shield_relay_cli
+  targets server
+  trust none
+
+use shield_limits.ShieldLimits;
+use shield_limits.default_limits;
+use shield_limits.limits_with_handshake_timeout_secs;
+use shield_limits.limits_with_idle_timeout_secs;
+use shield_limits.limits_with_max_concurrent_crypto_tasks;
+use shield_limits.limits_with_max_connections;
+use shield_limits.limits_with_max_connections_per_source;
+use shield_limits.limits_with_max_handshaking_connections;
+use shield_limits.limits_with_max_handshaking_per_source;
+use shield_limits.limits_with_upstream_connect_timeout_secs;
+use shield_limits.limits_with_write_timeout_secs;
+use shield_limits.validate_limits;
+use shield_relay.ListenConfig;
+use shield_relay.UpstreamConfig;
+use shield_relay.new_listen_config;
+use shield_relay.new_upstream_config;
+use shield_relay.validate_listen_config;
+use shield_relay.validate_upstream_config;
+
+// ADR 0063 決定 3・決定 4.5: 常駐中継 CLI の起動引数の解釈（純粋。入出力なし）
+//
+// 起動引数は `--名前=値` か `--名前 値` の形（`--allow-non-loopback-upstream` だけは値なし）。
+// 必須: --listen=HOST:PORT（既定値なし）、--upstream=HOST:PORT（数値 IP のみ）、--cert、--key、--name（SNI。複数可）。
+// 任意: --allow-non-loopback-upstream、資源上限（--max-connections など。範囲は shield_limits が検証する）。
+// 引数の値（鍵のパスを含む）はエラー文に載せない。載せるのは引数の名前だけ。
+
+pub struct RelayCliConfig {
+  listen: ListenConfig,
+  upstream: UpstreamConfig,
+  cert_path: String,
+  key_path: String,
+  names: List<String>,
+  limits: ShieldLimits,
+}
+
+fn sub_bytes(b: &Bytes, start: Int, end: Int) -> Bytes
+  intent "範囲 [start, end) の複製（範囲外は空）"
+  requires none
+  ensures none
+  effects none
+{
+  if start < 0 || end > b.byte_len() || start >= end {
+    return Bytes.new();
+  }
+  return b.slice(start, end).unwrap_or(Bytes.new());
+}
+
+fn list_text(items: &List<String>, i: Int) -> String
+  intent "文字列の一覧の i 番目の複製（範囲外は空）"
+  requires none
+  ensures none
+  effects none
+{
+  return match items.get(i) {
+    Some(v) => v.clone(),
+    None => "",
+  };
+}
+
+fn bytes_text(b: &Bytes) -> String
+  intent "Bytes を文字列にする（不正な UTF-8 は空）"
+  requires none
+  ensures none
+  effects none
+{
+  return b.to_string_utf8().unwrap_or("");
+}
+
+pub fn parse_decimal(text: &String) -> Option<Int>
+  intent "数字だけの 10 進の並びを非負の整数にする（空・数字以外・10 桁超は None）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = text.as_bytes();
+  let n_len = b.byte_len();
+  if n_len == 0 || n_len > 9 {
+    return None;
+  }
+  let mut n = 0;
+  let mut i = 0;
+  while i < n_len {
+    let c = b.get(i).unwrap_or(0);
+    if c < 48 || c > 57 {
+      return None;
+    }
+    n = n * 10 + (c - 48);
+    i = i + 1;
+  }
+  return Some(n);
+}
+
+pub fn parse_host_port(text: &String) -> Option<(String, Int)>
+  intent "HOST:PORT を分ける（最後の ':' で分ける。IPv6 は [::1]:8443 のように角括弧で囲む）"
+  requires none
+  ensures none
+  effects none
+{
+  let b = text.as_bytes();
+  let n_len = b.byte_len();
+  let mut colon = 0 - 1;
+  let mut i = 0;
+  while i < n_len {
+    if b.get(i).unwrap_or(0) == 58 {
+      colon = i;
+    }
+    i = i + 1;
+  }
+  if colon <= 0 || colon >= n_len - 1 {
+    return None;
+  }
+  let port_opt = parse_decimal(&bytes_text(&sub_bytes(&b, colon + 1, n_len)));
+  if port_opt.is_none() {
+    return None;
+  }
+  let port = port_opt.unwrap_or(0);
+  let mut host_b = sub_bytes(&b, 0, colon);
+  let h_len = host_b.byte_len();
+  if host_b.get(0).unwrap_or(0) == 91 {
+    if h_len < 3 || host_b.get(h_len - 1).unwrap_or(0) != 93 {
+      return None;
+    }
+    host_b = sub_bytes(&host_b, 1, h_len - 1);
+  } else {
+    // 角括弧なしのホストに ':' があれば IPv6 の書き間違い
+    let mut j = 0;
+    while j < h_len {
+      if host_b.get(j).unwrap_or(0) == 58 {
+        return None;
+      }
+      j = j + 1;
+    }
+  }
+  return Some((bytes_text(&host_b), port));
+}
+
+// 値を取る引数の名前（`--` を除く）かどうか
+fn takes_value(name: &String) -> Bool
+  intent "値を取る引数の名前か"
+  requires none
+  ensures none
+  effects none
+{
+  let n = name.clone();
+  return n == "listen" || n == "upstream" || n == "cert" || n == "key" || n == "name" || n == "max-connections" || n == "max-handshaking" || n == "max-connections-per-source" || n == "max-handshaking-per-source" || n == "max-crypto-tasks" || n == "handshake-timeout" || n == "idle-timeout" || n == "write-timeout" || n == "upstream-connect-timeout";
+}
+
+pub struct RawArg {
+  name: String,
+  value: Option<String>,
+}
+
+fn split_args(args: &List<String>) -> Result<List<RawArg>, String>
+  intent "`--名前=値`・`--名前 値`・`--フラグ` を (名前, 値) の並びにする。未知の形はエラー"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut i = 0;
+  while i < args.len() {
+    let a = list_text(&args, i);
+    let b = a.as_bytes();
+    if b.byte_len() < 3 || b.get(0).unwrap_or(0) != 45 || b.get(1).unwrap_or(0) != 45 {
+      return Err("引数が不正です（--名前=値 の形で指定してください）");
+    }
+    let mut eq = 0 - 1;
+    let mut k = 2;
+    while k < b.byte_len() && eq < 0 {
+      if b.get(k).unwrap_or(0) == 61 {
+        eq = k;
+      }
+      k = k + 1;
+    }
+    if eq >= 0 {
+      let name = bytes_text(&sub_bytes(&b, 2, eq));
+      if !takes_value(&name) {
+        return Err("値を取らない引数に値が付いています");
+      }
+      out.push(RawArg { name: name, value: Some(bytes_text(&sub_bytes(&b, eq + 1, b.byte_len()))) });
+    } else {
+      let name = bytes_text(&sub_bytes(&b, 2, b.byte_len()));
+      if takes_value(&name) {
+        if i + 1 >= args.len() {
+          return Err("値が足りない引数があります");
+        }
+        out.push(RawArg { name: name, value: Some(list_text(&args, i + 1)) });
+        i = i + 1;
+      } else {
+        out.push(RawArg { name: name, value: None });
+      }
+    }
+    i = i + 1;
+  }
+  return Ok(out);
+}
+
+fn find_value(raws: &List<RawArg>, name: &String) -> Result<Option<String>, String>
+  intent "名前に対応する値を返す（無ければ None。同じ名前の重複はエラー）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut found = None;
+  let mut i = 0;
+  while i < raws.len() {
+    match raws.get(i) {
+      Some(r) => {
+        if r.name == name.clone() {
+          if found.is_some() {
+            return Err("同じ引数が複数回指定されています");
+          }
+          found = Some(r.value.clone().unwrap_or(""));
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(found);
+}
+
+fn required(raws: &List<RawArg>, name: &String, message: &String) -> Result<String, String>
+  intent "必須の引数の値を返す"
+  requires none
+  ensures none
+  effects none
+{
+  match find_value(&raws, &name) {
+    Err(e) => {
+      return Err(e);
+    }
+    Ok(found) => {
+      let v = found.unwrap_or("");
+      if v.as_bytes().is_empty() {
+        return Err(message.clone());
+      }
+      return Ok(v);
+    }
+  }
+}
+
+fn limit_value(raws: &List<RawArg>, name: &String) -> Result<Option<Int>, String>
+  intent "資源上限の引数の値（無ければ None。数字以外はエラー）"
+  requires none
+  ensures none
+  effects none
+{
+  match find_value(&raws, &name) {
+    Err(e) => {
+      return Err(e);
+    }
+    Ok(None) => {
+      return Ok(None);
+    }
+    Ok(Some(v)) => {
+      let n = parse_decimal(&v);
+      if n.is_none() {
+        return Err("資源上限の値は数字だけで指定してください");
+      }
+      return Ok(n);
+    }
+  }
+}
+
+pub fn parse_relay_args(args: &List<String>) -> Result<RelayCliConfig, String>
+  intent "起動引数から常駐中継の設定を作る。必須の欠落・不正な値・範囲外・規則違反（DNS 名、非ループバック上流など）は起動拒否のエラー文を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut raws = List.new();
+  match split_args(&args) {
+    Ok(r) => {
+      raws = r;
+    }
+    Err(e) => {
+      return Err(e);
+    }
+  }
+  // 未知の引数名は拒否する（綴り間違いで設定が黙って無視されるのを防ぐ）
+  let mut ui = 0;
+  while ui < raws.len() {
+    let n = raws.get(ui).map(|r| r.name.clone()).unwrap_or("");
+    if !takes_value(&n) && n != "allow-non-loopback-upstream" {
+      return Err("未知の引数があります");
+    }
+    ui = ui + 1;
+  }
+
+  let mut listen_text = "";
+  match required(&raws, &"listen", &"--listen=HOST:PORT は必須です（既定値はありません）") {
+    Ok(v) => {
+      listen_text = v;
+    }
+    Err(e) => {
+      return Err(e);
+    }
+  }
+  let mut upstream_text = "";
+  match required(&raws, &"upstream", &"--upstream=IP:PORT は必須です") {
+    Ok(v) => {
+      upstream_text = v;
+    }
+    Err(e) => {
+      return Err(e);
+    }
+  }
+  let mut cert_path = "";
+  match required(&raws, &"cert", &"--cert=PATH は必須です") {
+    Ok(v) => {
+      cert_path = v;
+    }
+    Err(e) => {
+      return Err(e);
+    }
+  }
+  let mut key_path = "";
+  match required(&raws, &"key", &"--key=PATH は必須です") {
+    Ok(v) => {
+      key_path = v;
+    }
+    Err(e) => {
+      return Err(e);
+    }
+  }
+
+  let mut names = List.new();
+  let mut ni = 0;
+  while ni < raws.len() {
+    match raws.get(ni) {
+      Some(r) => {
+        if r.name == "name" {
+          let v = r.value.clone().unwrap_or("");
+          if v.as_bytes().is_empty() {
+            return Err("--name が空です");
+          }
+          names.push(v);
+        }
+      }
+      None => {}
+    }
+    ni = ni + 1;
+  }
+  if names.len() == 0 {
+    return Err("--name=SNI は 1 つ以上必要です");
+  }
+
+  let mut allow_non_loopback = false;
+  let mut ai = 0;
+  while ai < raws.len() {
+    match raws.get(ai) {
+      Some(r) => {
+        if r.name == "allow-non-loopback-upstream" {
+          allow_non_loopback = true;
+        }
+      }
+      None => {}
+    }
+    ai = ai + 1;
+  }
+
+  let l_hp = parse_host_port(&listen_text);
+  if l_hp.is_none() {
+    return Err("--listen は HOST:PORT の形で指定してください");
+  }
+  let (l_host, l_port) = l_hp.unwrap_or(("", 0));
+  let u_hp = parse_host_port(&upstream_text);
+  if u_hp.is_none() {
+    return Err("--upstream は IP:PORT の形で指定してください");
+  }
+  let (u_host, u_port) = u_hp.unwrap_or(("", 0));
+
+  let listen = new_listen_config(l_host, l_port);
+  match validate_listen_config(&listen) {
+    Err(_) => {
+      return Err("待ち受けアドレスが不正です");
+    }
+    Ok(_) => {}
+  }
+  let upstream = new_upstream_config(u_host, u_port, allow_non_loopback);
+  match validate_upstream_config(&upstream) {
+    Err(_) => {
+      return Err("上流が不正です（数値の IP のみ。非ループバックは --allow-non-loopback-upstream が必要）");
+    }
+    Ok(_) => {}
+  }
+
+  let mut limit_names = List.new();
+  limit_names.push("max-connections");
+  limit_names.push("max-handshaking");
+  limit_names.push("max-connections-per-source");
+  limit_names.push("max-handshaking-per-source");
+  limit_names.push("max-crypto-tasks");
+  limit_names.push("handshake-timeout");
+  limit_names.push("idle-timeout");
+  limit_names.push("write-timeout");
+  limit_names.push("upstream-connect-timeout");
+  let mut li = 0;
+  while li < limit_names.len() {
+    let nm = list_text(&limit_names, li);
+    match limit_value(&raws, &nm) {
+      Err(e) => {
+        return Err(e);
+      }
+      Ok(_) => {}
+    }
+    li = li + 1;
+  }
+  let mut limits = default_limits();
+  match limit_value(&raws, &"max-connections").unwrap_or(None) {
+    Some(n) => {
+      limits = limits_with_max_connections(&limits, n);
+    }
+    None => {}
+  }
+  match limit_value(&raws, &"max-handshaking").unwrap_or(None) {
+    Some(n) => {
+      limits = limits_with_max_handshaking_connections(&limits, n);
+    }
+    None => {}
+  }
+  match limit_value(&raws, &"max-connections-per-source").unwrap_or(None) {
+    Some(n) => {
+      limits = limits_with_max_connections_per_source(&limits, n);
+    }
+    None => {}
+  }
+  match limit_value(&raws, &"max-handshaking-per-source").unwrap_or(None) {
+    Some(n) => {
+      limits = limits_with_max_handshaking_per_source(&limits, n);
+    }
+    None => {}
+  }
+  match limit_value(&raws, &"max-crypto-tasks").unwrap_or(None) {
+    Some(n) => {
+      limits = limits_with_max_concurrent_crypto_tasks(&limits, n);
+    }
+    None => {}
+  }
+  match limit_value(&raws, &"handshake-timeout").unwrap_or(None) {
+    Some(n) => {
+      limits = limits_with_handshake_timeout_secs(&limits, n);
+    }
+    None => {}
+  }
+  match limit_value(&raws, &"idle-timeout").unwrap_or(None) {
+    Some(n) => {
+      limits = limits_with_idle_timeout_secs(&limits, n);
+    }
+    None => {}
+  }
+  match limit_value(&raws, &"write-timeout").unwrap_or(None) {
+    Some(n) => {
+      limits = limits_with_write_timeout_secs(&limits, n);
+    }
+    None => {}
+  }
+  match limit_value(&raws, &"upstream-connect-timeout").unwrap_or(None) {
+    Some(n) => {
+      limits = limits_with_upstream_connect_timeout_secs(&limits, n);
+    }
+    None => {}
+  }
+  match validate_limits(&limits) {
+    Err(_) => {
+      return Err("資源上限が範囲外です（ADR 0063 決定 4.5）");
+    }
+    Ok(_) => {}
+  }
+
+  return Ok(RelayCliConfig { listen: listen, upstream: upstream, cert_path: cert_path, key_path: key_path, names: names, limits: limits });
+}
