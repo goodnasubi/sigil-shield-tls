@@ -22,8 +22,10 @@ use shield_handshake.handshake_client_app_protection;
 use shield_handshake.handshake_phase;
 use shield_handshake.handshake_server_app_protection;
 use shield_handshake.handshake_set_p256_key;
+use shield_key_update.key_update_tx_limit;
 use shield_limits.ShieldLimits;
 use shield_limits.max_cert_file_size;
+use shield_limits.max_consecutive_empty_app_data;
 use shield_limits.max_plain_record_payload;
 use shield_proxy_v2.ProxyEndpoint;
 use shield_proxy_v2.build_proxy_v2_header;
@@ -703,6 +705,8 @@ fn relay_loop(st: &TcpStream, up: &mut TcpClient, est: &mut Established, limits:
   let idle_ms = limits.idle_timeout_secs * 1000;
   let write_ms = limits.write_timeout_secs * 1000;
   let mut inbuf = est.pending.clone();
+  let mut empty_run = 0;
+  let mut sent_records = 0;
   while true {
     // 先に、溜まっている完全なレコードを全部処理する
     let mut more = true;
@@ -729,7 +733,15 @@ fn relay_loop(st: &TcpStream, up: &mut TcpClient, est: &mut Established, limits:
               match open_outcome_content_type(&out) {
                 ContentType.ApplicationData => {
                   let plain = open_outcome_plaintext(&out);
-                  if plain.byte_len() > 0 {
+                  if plain.byte_len() == 0 {
+                    // 空の application_data が続くだけの接続を保たない（上限は shield_limits）
+                    empty_run = empty_run + 1;
+                    if empty_run > max_consecutive_empty_app_data() {
+                      finish_with_internal_error(&st, &mut est.tx, write_ms);
+                      return RelayResultClassification.ClientTruncated;
+                    }
+                  } else {
+                    empty_run = 0;
                     match task.timeout(write_ms, || up.write_all(&plain)) {
                       Some(Ok(_)) => {}
                       _ => {
@@ -792,6 +804,13 @@ fn relay_loop(st: &TcpStream, up: &mut TcpClient, est: &mut Established, limits:
           finish_with_close_notify(&st, &mut est.tx, write_ms);
           return RelayResultClassification.HandshakeSuccess;
         }
+        // 同じ送信鍵で送るレコード数の上限（KeyUpdate は未対応なので、上限に達する前に閉じる）
+        let n = (b.byte_len() + max_plain_record_payload() - 1) / max_plain_record_payload();
+        if sent_records + n > key_update_tx_limit() {
+          finish_with_close_notify(&st, &mut est.tx, write_ms);
+          return RelayResultClassification.LimitExceeded;
+        }
+        sent_records = sent_records + n;
         if !send_sealed(&st, &mut est.tx, &b, write_ms) {
           return RelayResultClassification.TimeoutExpired;
         }
