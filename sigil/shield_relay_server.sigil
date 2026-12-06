@@ -51,9 +51,10 @@ use shield_relay.parse_ipv6_hextets;
 use shield_relay.sanitize_sni_for_log;
 use shield_relay.tracker_connection_closed;
 use shield_relay.tracker_handshake_finished;
-use shield_relay.tracker_release_crypto;
+use shield_relay.tracker_new_conn_id;
+use shield_relay.tracker_release_crypto_owned;
 use shield_relay.tracker_try_accept;
-use shield_relay.tracker_try_acquire_crypto;
+use shield_relay.tracker_try_acquire_crypto_owned;
 use shield_relay_cli.RelayCliConfig;
 use shield_relay_cli.parse_relay_args;
 
@@ -288,7 +289,7 @@ fn write_all_records(st: &TcpStream, recs: &List<Bytes>) -> Bool
   return true;
 }
 
-fn acquire_crypto(tracker: &Lock<RelayTracker>, limits: &ShieldLimits) -> Bool
+fn acquire_crypto(tracker: &Lock<RelayTracker>, limits: &ShieldLimits, owner: Int) -> Bool
   intent "鍵交換と署名の同時計算の枠を取る（空くまで少しずつ待つ。全体はハンドシェイクの期限で打ち切られる）"
   requires none
   ensures none
@@ -303,7 +304,7 @@ fn acquire_crypto(tracker: &Lock<RelayTracker>, limits: &ShieldLimits) -> Bool
       Ok(g0) => {
         let mut g = g0;
         let t = g.get_mut();
-        got = tracker_try_acquire_crypto(&mut t, &limits);
+        got = tracker_try_acquire_crypto_owned(&mut t, &limits, owner);
       }
     }
     if got {
@@ -314,7 +315,7 @@ fn acquire_crypto(tracker: &Lock<RelayTracker>, limits: &ShieldLimits) -> Bool
   return false;
 }
 
-fn release_crypto(tracker: &Lock<RelayTracker>)
+fn release_crypto(tracker: &Lock<RelayTracker>, owner: Int)
   intent "暗号計算の枠を返す"
   requires none
   ensures none
@@ -325,7 +326,7 @@ fn release_crypto(tracker: &Lock<RelayTracker>)
     Ok(g0) => {
       let mut g = g0;
       let t = g.get_mut();
-      tracker_release_crypto(&mut t);
+      tracker_release_crypto_owned(&mut t, owner);
     }
   }
 }
@@ -372,13 +373,13 @@ fn read_hello_message(st: &TcpStream, prev: Bytes, skip_ccs: Bool) -> Option<(By
   return None;
 }
 
-fn run_hello(session: &mut HandshakeSession, msg: &Bytes, s_rand: &Bytes, xk: &Option<X25519PrivateKey>, second: Bool, tracker: &Lock<RelayTracker>, limits: &ShieldLimits) -> Option<List<Bytes>>
+fn run_hello(session: &mut HandshakeSession, msg: &Bytes, s_rand: &Bytes, xk: &Option<X25519PrivateKey>, second: Bool, owner: Int, tracker: &Lock<RelayTracker>, limits: &ShieldLimits) -> Option<List<Bytes>>
   intent "暗号計算の枠を取って ClientHello（second のときは HRR 後の ClientHello2）を処理し、返送するレコードを返す"
   requires none
   ensures none
   effects clock, task.share, task.suspend
 {
-  if !acquire_crypto(&tracker, &limits) {
+  if !acquire_crypto(&tracker, &limits, owner) {
     return None;
   }
   let mut out = None;
@@ -402,11 +403,11 @@ fn run_hello(session: &mut HandshakeSession, msg: &Bytes, s_rand: &Bytes, xk: &O
     }
     None => {}
   }
-  release_crypto(&tracker);
+  release_crypto(&tracker, owner);
   return out;
 }
 
-fn handshake(st: &TcpStream, store: &CertificateStore, tracker: &Lock<RelayTracker>, limits: &ShieldLimits) -> Handshaken
+fn handshake(st: &TcpStream, store: &CertificateStore, tracker: &Lock<RelayTracker>, limits: &ShieldLimits, owner: Int) -> Handshaken
   intent "TLS 1.3 ハンドシェイクを終え、通信用の保護状態・SNI・先読み済みのバイト列を返す。失敗は結果の分類で返す"
   requires none
   ensures none
@@ -453,7 +454,7 @@ fn handshake(st: &TcpStream, store: &CertificateStore, tracker: &Lock<RelayTrack
                     return Handshaken.Failed(RelayResultClassification.UpstreamInternalError);
                   }
                   let mut flight_recs = List.new();
-                  match run_hello(&mut session, &ch_msg, &s_rand, &xk, false, &tracker, &limits) {
+                  match run_hello(&mut session, &ch_msg, &s_rand, &xk, false, owner, &tracker, &limits) {
                     Some(recs) => {
                       flight_recs = recs;
                     }
@@ -480,7 +481,7 @@ fn handshake(st: &TcpStream, store: &CertificateStore, tracker: &Lock<RelayTrack
                       }
                       Some((ch2, rest2)) => {
                         cur = rest2;
-                        match run_hello(&mut session, &ch2, &s_rand, &xk, true, &tracker, &limits) {
+                        match run_hello(&mut session, &ch2, &s_rand, &xk, true, owner, &tracker, &limits) {
                           None => {
                             let _ = st.write_all(&build_plaintext_fatal_alert_record(&AlertDescription.HandshakeFailure));
                             return Handshaken.Failed(RelayResultClassification.ClientTruncated);
@@ -944,6 +945,24 @@ fn track_closed(tracker: &Lock<RelayTracker>, peer: &String, was_handshaking: Bo
   }
 }
 
+fn new_conn_id(tracker: &Lock<RelayTracker>) -> Int
+  intent "接続の識別子を振る（暗号計算の枠の持ち主の記録用）"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match tracker.acquire() {
+    Err(_) => {
+      return 0;
+    }
+    Ok(g0) => {
+      let mut g = g0;
+      let t = g.get_mut();
+      return tracker_new_conn_id(&mut t);
+    }
+  }
+}
+
 fn handle_connection(st: &TcpStream, store: &CertificateStore, tracker: &Lock<RelayTracker>, up_cfg: &UpstreamConfig, limits: &ShieldLimits)
   intent "1 接続を最後まで処理し、秘密を含まない 1 行のログを出す"
   requires none
@@ -957,8 +976,11 @@ fn handle_connection(st: &TcpStream, store: &CertificateStore, tracker: &Lock<Re
     let _ = st.shutdown();
     return;
   }
+  let owner = new_conn_id(&tracker);
   let hs_ms = limits.handshake_timeout_secs * 1000;
-  let hs = task.timeout(hs_ms, || handshake(&st, &store, &tracker, &limits));
+  let hs = task.timeout(hs_ms, || handshake(&st, &store, &tracker, &limits, owner));
+  // 期限切れで取り消されたときに暗号計算の枠が残らないよう、持ち主として返す（持っていなければ何もしない）
+  release_crypto(&tracker, owner);
   let mut outcome = RelayResultClassification.TimeoutExpired;
   let mut sni = None;
   let mut handshaking = true;

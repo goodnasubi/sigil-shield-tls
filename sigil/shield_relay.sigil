@@ -493,6 +493,8 @@ pub struct RelayTracker {
   active_handshakes: Int,
   active_crypto_tasks: Int,
   crypto_waiting_count: Int,
+  next_conn_id: Int,
+  crypto_owners: List<Int>,
   sources: List<SourceEntry>,
 }
 
@@ -502,7 +504,7 @@ pub fn new_relay_tracker() -> RelayTracker
   ensures none
   effects none
 {
-  return RelayTracker { active_connections: 0, active_handshakes: 0, active_crypto_tasks: 0, crypto_waiting_count: 0, sources: List.new() };
+  return RelayTracker { active_connections: 0, active_handshakes: 0, active_crypto_tasks: 0, crypto_waiting_count: 0, next_conn_id: 1, crypto_owners: List.new(), sources: List.new() };
 }
 
 pub fn tracker_active_connections(t: &RelayTracker) -> Int
@@ -988,6 +990,57 @@ pub fn tracker_release_crypto(tracker: &mut RelayTracker)
 {
   if tracker.active_crypto_tasks > 0 {
     tracker.active_crypto_tasks = tracker.active_crypto_tasks - 1;
+  }
+}
+
+pub fn tracker_new_conn_id(tracker: &mut RelayTracker) -> Int
+  intent "接続ごとの識別子を振る（暗号計算の枠の持ち主を覚えるため。1 から増える）"
+  requires none
+  ensures none
+  effects none
+{
+  let id = tracker.next_conn_id;
+  tracker.next_conn_id = id + 1;
+  return id;
+}
+
+pub fn tracker_try_acquire_crypto_owned(tracker: &mut RelayTracker, limits: &ShieldLimits, owner: Int) -> Bool
+  intent "暗号計算の枠の取得を試み、取れたら持ち主（接続の識別子）を同時に記録する（取り消されても持ち主が分かるように、カウントと記録を 1 回の操作で行う）"
+  requires none
+  ensures none
+  effects none
+{
+  if tracker_try_acquire_crypto(&mut tracker, &limits) {
+    tracker.crypto_owners.push(owner);
+    return true;
+  }
+  return false;
+}
+
+pub fn tracker_release_crypto_owned(tracker: &mut RelayTracker, owner: Int)
+  intent "持ち主が枠を持っているときだけ返す（持っていなければ何もしない。何度呼んでもよい）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut kept = List.new();
+  let mut found = false;
+  let mut i = 0;
+  while i < tracker.crypto_owners.len() {
+    let v = match tracker.crypto_owners.get(i) {
+      Some(x) => x,
+      None => 0 - 1,
+    };
+    if v == owner && !found {
+      found = true;
+    } else {
+      kept.push(v);
+    }
+    i = i + 1;
+  }
+  if found {
+    tracker.crypto_owners = kept;
+    tracker_release_crypto(&mut tracker);
   }
 }
 

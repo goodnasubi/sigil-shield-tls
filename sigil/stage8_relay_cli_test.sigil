@@ -2,6 +2,13 @@ module stage8_relay_cli_test
   targets server
   trust none
 
+use shield_limits.default_limits;
+use shield_limits.limits_with_max_concurrent_crypto_tasks;
+use shield_relay.new_relay_tracker;
+use shield_relay.tracker_active_crypto_tasks;
+use shield_relay.tracker_new_conn_id;
+use shield_relay.tracker_release_crypto_owned;
+use shield_relay.tracker_try_acquire_crypto_owned;
 use shield_relay_cli.parse_decimal;
 use shield_relay_cli.parse_host_port;
 use shield_relay_cli.parse_relay_args;
@@ -285,6 +292,43 @@ fn test_malformed_args() -> Int
   return 0;
 }
 
+fn test_crypto_owner() -> Int
+  intent "暗号計算の枠の持ち主の記録（取り消しで返し忘れた枠を、持ち主を指定して 1 度だけ返せる）"
+  requires none
+  ensures none
+  effects none
+{
+  let limits = limits_with_max_concurrent_crypto_tasks(&default_limits(), 2);
+  let mut t = new_relay_tracker();
+  let a = tracker_new_conn_id(&mut t);
+  let b = tracker_new_conn_id(&mut t);
+  let c = tracker_new_conn_id(&mut t);
+  if a == b || b == c {
+    return 201;
+  }
+  if !tracker_try_acquire_crypto_owned(&mut t, &limits, a) || !tracker_try_acquire_crypto_owned(&mut t, &limits, b) {
+    return 202;
+  }
+  if tracker_try_acquire_crypto_owned(&mut t, &limits, c) {
+    return 203;
+  }
+  // 持っていない接続が返しても何も起きない
+  tracker_release_crypto_owned(&mut t, c);
+  if tracker_active_crypto_tasks(&t) != 2 {
+    return 204;
+  }
+  // 持ち主が返す。2 度返しても 1 度分だけ減る
+  tracker_release_crypto_owned(&mut t, a);
+  tracker_release_crypto_owned(&mut t, a);
+  if tracker_active_crypto_tasks(&t) != 1 {
+    return 205;
+  }
+  if !tracker_try_acquire_crypto_owned(&mut t, &limits, c) {
+    return 206;
+  }
+  return 0;
+}
+
 pub fn main() -> Int
   intent "段 8（Issue #24）の引数解釈の試験を実行し、失敗した試験の番号を返す"
   requires none
@@ -314,6 +358,10 @@ pub fn main() -> Int
   let r6 = test_malformed_args();
   if r6 != 0 {
     return r6;
+  }
+  let r7 = test_crypto_owner();
+  if r7 != 0 {
+    return r7;
   }
   return 0;
 }
