@@ -152,6 +152,40 @@ code=$(curl --noproxy '*' -ks --tlsv1.3 --http1.1 --max-time 60 --resolve "examp
 cmp -s "$work/body.bin" "$work/body2.bin" || { echo "Test 6 failed: body mismatch" >&2; exit 1; }
 echo "Test 6 passed"
 
+echo "--- Test 7: concurrent handshakes do not multiply the CPU time (Issue #27) ---"
+CONC_PORT=$(free_port)
+cargs="[--listen,127.0.0.1:${CONC_PORT},--upstream,127.0.0.1:${UP_PORT},--cert,$work/chain.pem,--key,$work/key.pem,--name,example.com,--max-handshaking=32,--max-handshaking-per-source=32,--max-connections-per-source=32,--handshake-timeout=60]"
+"$work/relay" "$cargs" > "$work/relay3.log" 2>&1 & conc_pid=$!; pids+=($conc_pid)
+wait_listen "$work/relay3.log"
+python3 - "$conc_pid" "$CONC_PORT" <<'PY'
+import socket, ssl, sys, threading, os
+pid, port = int(sys.argv[1]), int(sys.argv[2])
+def cpu():
+    f = open('/proc/%d/stat' % pid).read().rsplit(')', 1)[1].split()
+    return (int(f[11]) + int(f[12])) / os.sysconf('SC_CLK_TCK')
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+def hs(res, i):
+    try:
+        s = ctx.wrap_socket(socket.create_connection(('127.0.0.1', port), timeout=90), server_hostname='example.com')
+        res[i] = True; s.close()
+    except Exception:
+        res[i] = False
+def run(n):
+    res = [None] * n; c0 = cpu()
+    th = [threading.Thread(target=hs, args=(res, i)) for i in range(n)]
+    [t.start() for t in th]; [t.join() for t in th]
+    assert all(res), 'handshake failed: %r' % res
+    return cpu() - c0
+one = min(run(1) for _ in range(2))
+n = 6
+many = run(n)
+print('cpu: 1 handshake = %.2fs, %d concurrent = %.2fs (%.2f per handshake)' % (one, n, many, many / n))
+# 同時に重ねても 1 件あたりの CPU 時間が 2.5 倍以内（修正前は 2 件でも約 5 倍）
+assert many <= 2.5 * n * one, 'concurrent handshakes cost too much CPU'
+PY
+echo "Test 7 passed"
+
 echo "--- Test 4: invalid arguments are refused at startup ---"
 set +e
 "$work/relay" "[--listen,127.0.0.1:1,--upstream,backend.internal:80,--cert,x,--key,y,--name,example.com]" > "$work/bad.log" 2>&1

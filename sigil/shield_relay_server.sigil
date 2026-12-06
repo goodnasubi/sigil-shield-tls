@@ -375,15 +375,12 @@ fn read_hello_message(st: &TcpStream, prev: Bytes, skip_ccs: Bool) -> Option<(By
   return None;
 }
 
-fn run_hello(session: &mut HandshakeSession, msg: &Bytes, s_rand: &Bytes, xk: &Option<X25519PrivateKey>, second: Bool, owner: Int, tracker: &Lock<RelayTracker>, limits: &ShieldLimits) -> Option<List<Bytes>>
-  intent "暗号計算の枠を取って ClientHello（second のときは HRR 後の ClientHello2）を処理し、返送するレコードを返す"
+fn run_hello(session: &mut HandshakeSession, msg: &Bytes, s_rand: &Bytes, xk: &Option<X25519PrivateKey>, second: Bool) -> Option<List<Bytes>>
+  intent "ClientHello（second のときは HRR 後の ClientHello2）を処理し、返送するレコードを返す（暗号計算の枠は呼び出し側が持つ）"
   requires none
   ensures none
-  effects clock, task.share, task.suspend
+  effects none
 {
-  if !acquire_crypto(&tracker, &limits, owner) {
-    return None;
-  }
   let mut out = None;
   match xk {
     Some(x) => {
@@ -405,7 +402,6 @@ fn run_hello(session: &mut HandshakeSession, msg: &Bytes, s_rand: &Bytes, xk: &O
     }
     None => {}
   }
-  release_crypto(&tracker, owner);
   return out;
 }
 
@@ -442,8 +438,14 @@ fn handshake(st: &TcpStream, store: &CertificateStore, tracker: &Lock<RelayTrack
                 }
                 Some(bundle) => {
                   let mut session = create_session_for_bundle(&bundle);
+                  // 重い暗号計算（一時鍵の生成と署名）は、すべて同じ枠の中で行う。
+                  // ネイティブの実行はアロケータが全体で 1 つのロックなので、複数の接続で同時に計算すると競合して極端に遅くなる（README）。
+                  if !acquire_crypto(&tracker, &limits, owner) {
+                    return Handshaken.Failed(RelayResultClassification.LimitExceeded);
+                  }
                   match fresh_p256() {
                     None => {
+                      release_crypto(&tracker, owner);
                       return Handshaken.Failed(RelayResultClassification.UpstreamInternalError);
                     }
                     Some(pk) => {
@@ -453,10 +455,13 @@ fn handshake(st: &TcpStream, store: &CertificateStore, tracker: &Lock<RelayTrack
                   let s_rand = random.bytes(32).unwrap_or(Bytes.new());
                   let xk = fresh_x25519();
                   if xk.is_none() || s_rand.byte_len() != 32 {
+                    release_crypto(&tracker, owner);
                     return Handshaken.Failed(RelayResultClassification.UpstreamInternalError);
                   }
                   let mut flight_recs = List.new();
-                  match run_hello(&mut session, &ch_msg, &s_rand, &xk, false, owner, &tracker, &limits) {
+                  let first = run_hello(&mut session, &ch_msg, &s_rand, &xk, false);
+                  release_crypto(&tracker, owner);
+                  match first {
                     Some(recs) => {
                       flight_recs = recs;
                     }
@@ -483,7 +488,12 @@ fn handshake(st: &TcpStream, store: &CertificateStore, tracker: &Lock<RelayTrack
                       }
                       Some((ch2, rest2)) => {
                         cur = rest2;
-                        match run_hello(&mut session, &ch2, &s_rand, &xk, true, owner, &tracker, &limits) {
+                        if !acquire_crypto(&tracker, &limits, owner) {
+                          return Handshaken.Failed(RelayResultClassification.LimitExceeded);
+                        }
+                        let second = run_hello(&mut session, &ch2, &s_rand, &xk, true);
+                        release_crypto(&tracker, owner);
+                        match second {
                           None => {
                             let _ = st.write_all(&build_plaintext_fatal_alert_record(&AlertDescription.HandshakeFailure));
                             return Handshaken.Failed(RelayResultClassification.ClientTruncated);
