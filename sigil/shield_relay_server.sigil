@@ -13,7 +13,9 @@ use shield_client_hello.ServerName;
 use shield_client_hello.client_hello_server_name;
 use shield_client_hello.parse_client_hello;
 use shield_handshake.HandshakePhase;
+use shield_handshake.HandshakeSession;
 use shield_handshake.flight_records;
+use shield_handshake.handle_client_hello2_explicit;
 use shield_handshake.handle_client_hello_explicit;
 use shield_handshake.handle_client_record;
 use shield_handshake.handshake_client_app_protection;
@@ -27,6 +29,8 @@ use shield_proxy_v2.ProxyEndpoint;
 use shield_proxy_v2.build_proxy_v2_header;
 use shield_proxy_v2.new_ipv4;
 use shield_record.ContentType;
+use shield_record.new_reassembler;
+use shield_record.reassembler_feed_bytes;
 use shield_record_crypto.RecordProtection;
 use shield_record_crypto.open_outcome_content_type;
 use shield_record_crypto.open_outcome_plaintext;
@@ -326,18 +330,93 @@ fn release_crypto(tracker: &Lock<RelayTracker>)
   }
 }
 
+fn read_hello_message(st: &TcpStream, prev: Bytes, skip_ccs: Bool) -> Option<(Bytes, Bytes)>
+  intent "ClientHello（複数レコードに分かれてもよい）を上限つきで組み立てて 1 メッセージにする。HRR 後は互換用の ChangeCipherSpec を 1 つ読み飛ばす。(メッセージ, 残り)"
+  requires none
+  ensures none
+  effects net.server, task.suspend
+{
+  let mut r = new_reassembler();
+  let mut cur = prev;
+  let mut ccs_left = 0;
+  if skip_ccs {
+    ccs_left = 1;
+  }
+  while true {
+    match read_handshake_record(&st, cur) {
+      None => {
+        return None;
+      }
+      Some((rec, rest)) => {
+        cur = rest;
+        if rec.get(0).unwrap_or(0) == 20 && ccs_left > 0 {
+          ccs_left = ccs_left - 1;
+        } else {
+          match reassembler_feed_bytes(&mut r, &rec) {
+            Err(_) => {
+              return None;
+            }
+            Ok(done) => {
+              match done {
+                Some(msg) => {
+                  return Some((msg, cur));
+                }
+                None => {}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return None;
+}
+
+fn run_hello(session: &mut HandshakeSession, msg: &Bytes, s_rand: &Bytes, xk: &Option<X25519PrivateKey>, second: Bool, tracker: &Lock<RelayTracker>, limits: &ShieldLimits) -> Option<List<Bytes>>
+  intent "暗号計算の枠を取って ClientHello（second のときは HRR 後の ClientHello2）を処理し、返送するレコードを返す"
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  if !acquire_crypto(&tracker, &limits) {
+    return None;
+  }
+  let mut out = None;
+  match xk {
+    Some(x) => {
+      if second {
+        match handle_client_hello2_explicit(&mut session, &msg, &s_rand, &x) {
+          Ok(flight) => {
+            out = Some(flight_records(&flight));
+          }
+          Err(_) => {}
+        }
+      } else {
+        match handle_client_hello_explicit(&mut session, &msg, &s_rand, &x) {
+          Ok(flight) => {
+            out = Some(flight_records(&flight));
+          }
+          Err(_) => {}
+        }
+      }
+    }
+    None => {}
+  }
+  release_crypto(&tracker);
+  return out;
+}
+
 fn handshake(st: &TcpStream, store: &CertificateStore, tracker: &Lock<RelayTracker>, limits: &ShieldLimits) -> Handshaken
   intent "TLS 1.3 ハンドシェイクを終え、通信用の保護状態・SNI・先読み済みのバイト列を返す。失敗は結果の分類で返す"
   requires none
   ensures none
   effects clock, net.server, random, task.share, task.suspend
 {
-  match read_handshake_record(&st, Bytes.new()) {
+  match read_hello_message(&st, Bytes.new(), false) {
     None => {
       return Handshaken.Failed(RelayResultClassification.ClientTruncated);
     }
-    Some((ch_rec, rem1)) => {
-      let ch_msg = ch_rec.slice(5, ch_rec.byte_len()).unwrap_or(Bytes.new());
+    Some((ch_msg, rem1)) => {
       match parse_client_hello(&ch_msg) {
         Err(_) => {
           let _ = st.write_all(&build_plaintext_fatal_alert_record(&AlertDescription.DecodeError));
@@ -373,32 +452,48 @@ fn handshake(st: &TcpStream, store: &CertificateStore, tracker: &Lock<RelayTrack
                   if xk.is_none() || s_rand.byte_len() != 32 {
                     return Handshaken.Failed(RelayResultClassification.UpstreamInternalError);
                   }
-                  if !acquire_crypto(&tracker, &limits) {
-                    return Handshaken.Failed(RelayResultClassification.LimitExceeded);
-                  }
                   let mut flight_recs = List.new();
-                  let mut hello_ok = false;
-                  match xk {
-                    Some(x) => {
-                      match handle_client_hello_explicit(&mut session, &ch_msg, &s_rand, &x) {
-                        Ok(flight) => {
-                          flight_recs = flight_records(&flight);
-                          hello_ok = true;
-                        }
-                        Err(_) => {}
-                      }
+                  match run_hello(&mut session, &ch_msg, &s_rand, &xk, false, &tracker, &limits) {
+                    Some(recs) => {
+                      flight_recs = recs;
                     }
-                    None => {}
-                  }
-                  release_crypto(&tracker);
-                  if !hello_ok {
-                    let _ = st.write_all(&build_plaintext_fatal_alert_record(&AlertDescription.HandshakeFailure));
-                    return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+                    None => {
+                      let _ = st.write_all(&build_plaintext_fatal_alert_record(&AlertDescription.HandshakeFailure));
+                      return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+                    }
                   }
                   if !write_all_records(&st, &flight_recs) {
                     return Handshaken.Failed(RelayResultClassification.ClientTruncated);
                   }
                   let mut cur = rem1;
+                  let mut hrr = false;
+                  match handshake_phase(&session) {
+                    HandshakePhase.WaitingClientHello2 => {
+                      hrr = true;
+                    }
+                    _ => {}
+                  }
+                  if hrr {
+                    match read_hello_message(&st, cur, true) {
+                      None => {
+                        return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+                      }
+                      Some((ch2, rest2)) => {
+                        cur = rest2;
+                        match run_hello(&mut session, &ch2, &s_rand, &xk, true, &tracker, &limits) {
+                          None => {
+                            let _ = st.write_all(&build_plaintext_fatal_alert_record(&AlertDescription.HandshakeFailure));
+                            return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+                          }
+                          Some(recs2) => {
+                            if !write_all_records(&st, &recs2) {
+                              return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
                   let mut connected = false;
                   while !connected {
                     match read_handshake_record(&st, cur) {

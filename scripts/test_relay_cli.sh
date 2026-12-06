@@ -103,6 +103,55 @@ out=$(curl --noproxy '*' -ks --tlsv1.3 --http1.1 --max-time 30 --resolve "exampl
 [[ "${out##*$'\n'}" == 502 && "$out" == *"502 Bad Gateway"* ]] || { echo "Test 3 failed: $out" >&2; exit 1; }
 echo "Test 3 passed"
 
+echo "--- Test 5: HelloRetryRequest (client key share for an unsupported group first) ---"
+if command -v openssl >/dev/null 2>&1; then
+  out=$(printf 'GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n' | timeout 60 openssl s_client -connect "127.0.0.1:${RELAY_PORT}" -servername example.com -tls1_3 -groups secp384r1:X25519 -ign_eof 2>&1 || true)
+  [[ "$out" == *"HTTP/1.1 200 OK"* ]] || { echo "Test 5 failed: no 200 after HRR" >&2; echo "$out" | head -40 >&2; cat "$work/relay.log" >&2; exit 1; }
+  echo "Test 5 passed"
+else
+  echo "Test 5 skipped (openssl not found)"
+fi
+
+echo "--- Test 6: ClientHello split across two TLS records ---"
+cat > "$work/split_proxy.py" <<'PY'
+import socket, sys, threading
+lport = int(sys.argv[1]); tport = int(sys.argv[2])
+srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', lport)); srv.listen(8)
+def pump(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d: break
+            b.sendall(d)
+    except OSError: pass
+    try: b.shutdown(socket.SHUT_WR)
+    except OSError: pass
+def handle(c):
+    t = socket.create_connection(('127.0.0.1', tport))
+    d = b''
+    while len(d) < 5 or len(d) < 5 + int.from_bytes(d[3:5], 'big'):
+        x = c.recv(65536)
+        if not x: return
+        d += x
+    n = 5 + int.from_bytes(d[3:5], 'big'); rec, rest = d[:n], d[n:]
+    pl = rec[5:]; h = len(pl) // 2
+    t.sendall(rec[:3] + h.to_bytes(2, 'big') + pl[:h] + rec[:3] + (len(pl) - h).to_bytes(2, 'big') + pl[h:] + rest)
+    threading.Thread(target=pump, args=(c, t), daemon=True).start()
+    pump(t, c)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+PY
+SPLIT_PORT=$(free_port)
+python3 "$work/split_proxy.py" "$SPLIT_PORT" "$RELAY_PORT" & pids+=($!)
+sleep 0.3
+code=$(curl --noproxy '*' -ks --tlsv1.3 --http1.1 --max-time 60 --resolve "example.com:${SPLIT_PORT}:127.0.0.1" \
+  -o "$work/body2.bin" -w '%{http_code}' "https://example.com:${SPLIT_PORT}/")
+[[ "$code" == 200 ]] || { echo "Test 6 failed: status $code" >&2; cat "$work/relay.log" >&2; exit 1; }
+cmp -s "$work/body.bin" "$work/body2.bin" || { echo "Test 6 failed: body mismatch" >&2; exit 1; }
+echo "Test 6 passed"
+
 echo "--- Test 4: invalid arguments are refused at startup ---"
 set +e
 "$work/relay" "[--listen,127.0.0.1:1,--upstream,backend.internal:80,--cert,x,--key,y,--name,example.com]" > "$work/bad.log" 2>&1
