@@ -71,3 +71,34 @@ RSA 署名に対応せず（ECDSA P-256 のみ）、鍵交換は X25519 と secp
   - **G2 は外部公開を承認しない**（外部公開の承認は G3 で所有者が決定）
 
 
+
+## 段 8: 常駐中継 CLI（決定 3、決定 5、Issue #24）
+
+TLS 1.3 を終端し、後段の TCP（`aegis-waf` など）へ **PROXY protocol v2 + 平文 HTTP/1.1** で常駐中継する汎用 CLI（`sigil/shield_relay_server.sigil`）。
+`stage7_interop_server.sigil` は 4 接続固定の試験用なので、本番用はこちらを使う（試験用の固定鍵・固定乱数は使わない。鍵の素は接続ごとに `std.os.random` から作る）。
+
+```sh
+sigil build --root sigil sigil/shield_relay_server.sigil main -o shield-relay
+./shield-relay '[--listen,127.0.0.1:8443,--upstream,127.0.0.1:8080,--cert,/etc/shield/chain.pem,--key,/etc/shield/key.pem,--name,example.com]'
+```
+
+起動引数は 1 つの角括弧リスト（Sigil に argv を直接受ける API が無いため。`sigix` と同じ流儀）。`--名前=値` でも `--名前,値` でも書ける。数字だけの値は `--max-connections=2048` の形で書く（`--max-connections,2048` は整数として解釈されて型エラーになる）。
+
+| 引数 | 必須 | 内容 |
+|---|---|---|
+| `--listen=HOST:PORT` | 必須 | 待ち受け。既定値なし（決定 3）。IPv6 は `[::1]:8443` |
+| `--upstream=IP:PORT` | 必須 | 後段。数値 IP のみ（DNS 名は拒否）。1 つの待ち受けに 1 つ |
+| `--allow-non-loopback-upstream` | 任意 | 後段が非ループバックのときに必要。無ければ起動拒否 |
+| `--cert=PATH` / `--key=PATH` | 必須 | PEM のチェーンと PKCS#8 秘密鍵。symlink は追わない。鍵は権限 `0o077` が立っていれば拒否 |
+| `--name=SNI` | 必須（複数可） | 証明書が有効な名前（`*.example.com` 可）。未登録 SNI は拒否 |
+| `--max-connections` ほか | 任意 | 決定 4.5 の資源上限（`--max-handshaking`、`--max-connections-per-source`、`--max-handshaking-per-source`、`--max-crypto-tasks`）と期限（`--handshake-timeout`、`--idle-timeout`、`--write-timeout`、`--upstream-connect-timeout`。秒）。範囲外は起動拒否 |
+
+- 終了コード: 引数の不正 `2`、待ち受け失敗 `3`、証明書・鍵の読み込み・検証の失敗 `4`。エラー文にパスや内容は載せない。
+- 接続ごとの流れ: 上限の判定 → ハンドシェイク（全体の期限つき）→ 上流へ接続（期限つき）→ PROXY v2 ヘッダー（AUTHORITY=SNI、SSL=TLSv1.3）を 1 回送る → 双方向の中継（HTTP は解釈しない）。
+- 終了の扱い（決定 5.3）: 上流に接続できない・期限超過は固定の暗号化 502 のあと close_notify。上流の異常終了は close_notify なしで致命的 `internal_error`。上流の正常終了は送り切ってから close_notify。クライアントの切断（close_notify なし）は切り詰めとして上流を閉じる。ログは 1 接続 1 行（接続元・正規化済み SNI・結果分類）で、鍵・平文・ClientHello の中身は出さない。
+- 双方向の中継は `task.race` で「クライアントの読み取り」「上流の読み取り」「アイドル期限」のうち先に起きたものを処理する（読み取りは取り消されてもデータを失わない）。
+- 既知の制約:
+  - 標準ライブラリの `TcpClient` には書き込み側だけを閉じる操作が無いため、クライアントの close_notify では上流接続を閉じる（半閉じにはしない）。
+  - ハンドシェイク後にクライアントから届くハンドシェイクレコード（KeyUpdate など）は未対応で、致命的アラートで閉じる。
+  - 同一プロセス内で複数のハンドシェイクが重なると、ハンドシェイクの CPU 時間が 1 件のときより大きく増える（実測は PR 本文）。同時のハンドシェイクが多い環境では `--handshake-timeout` を延ばす。
+- 試験: `stage8_relay_cli_test`（引数解釈。評価器とネイティブ）と `scripts/test_relay_cli.sh`（curl で終端し、擬似の後段が PROXY v2 ヘッダーと平文 HTTP を受け取ること、480000 バイトの応答の一致、未登録 SNI の拒否、上流不在での固定 502、不正引数の起動拒否）。

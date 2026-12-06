@@ -79,7 +79,11 @@ run_entry stage6_p256_test "Stage 6 P-256 key exchange, key_share validation, an
 
 run_entry stage7_interop_load_test "Stage 7 interop, benchmark, and load records"
 
+run_entry stage8_relay_cli_test "Stage 8 relay CLI argument parsing"
+
 SIGIL_BIN="$sigil" "$repo_root/scripts/test_interop.sh"
 
-printf 'All Stage 1, Stage 2, Stage 3, Stage 4, Stage 5, Stage 6, and Stage 7 evaluator, native, and external interop tests passed.\n'
+SIGIL_BIN="$sigil" "$repo_root/scripts/test_relay_cli.sh"
+
+printf 'All Stage 1, Stage 2, Stage 3, Stage 4, Stage 5, Stage 6, Stage 7, and Stage 8 evaluator, native, and external interop tests passed.\n'
 

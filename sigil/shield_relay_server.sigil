@@ -1,0 +1,981 @@
+module shield_relay_server
+  targets server
+  trust none
+
+use shield_alert.AlertDescription;
+use shield_certificate.CertificateStore;
+use shield_certificate.create_session_for_bundle;
+use shield_certificate.load_bundle_from_pem_text;
+use shield_certificate.new_certificate_store;
+use shield_certificate.select_certificate_for_sni;
+use shield_certificate.validate_file_mode;
+use shield_client_hello.ServerName;
+use shield_client_hello.client_hello_server_name;
+use shield_client_hello.parse_client_hello;
+use shield_handshake.HandshakePhase;
+use shield_handshake.flight_records;
+use shield_handshake.handle_client_hello_explicit;
+use shield_handshake.handle_client_record;
+use shield_handshake.handshake_client_app_protection;
+use shield_handshake.handshake_phase;
+use shield_handshake.handshake_server_app_protection;
+use shield_handshake.handshake_set_p256_key;
+use shield_limits.ShieldLimits;
+use shield_limits.max_cert_file_size;
+use shield_limits.max_plain_record_payload;
+use shield_proxy_v2.ProxyEndpoint;
+use shield_proxy_v2.build_proxy_v2_header;
+use shield_proxy_v2.new_ipv4;
+use shield_record.ContentType;
+use shield_record_crypto.RecordProtection;
+use shield_record_crypto.open_outcome_content_type;
+use shield_record_crypto.open_outcome_plaintext;
+use shield_record_crypto.open_record;
+use shield_record_crypto.seal_record;
+use shield_relay.RelayResultClassification;
+use shield_relay.RelayTracker;
+use shield_relay.UpstreamConfig;
+use shield_relay.build_502_bad_gateway_response;
+use shield_relay.build_close_notify_record;
+use shield_relay.build_fatal_alert_record;
+use shield_relay.build_plaintext_fatal_alert_record;
+use shield_relay.extract_source_key;
+use shield_relay.format_relay_log;
+use shield_relay.new_relay_tracker;
+use shield_relay.parse_ipv4_octets;
+use shield_relay.parse_ipv6_hextets;
+use shield_relay.sanitize_sni_for_log;
+use shield_relay.tracker_connection_closed;
+use shield_relay.tracker_handshake_finished;
+use shield_relay.tracker_release_crypto;
+use shield_relay.tracker_try_accept;
+use shield_relay.tracker_try_acquire_crypto;
+use shield_relay_cli.RelayCliConfig;
+use shield_relay_cli.parse_relay_args;
+
+// Issue #24 / ADR 0063 決定 3・決定 5: TLS 1.3 終端のあと、後段 TCP へ PROXY protocol v2 + 平文 HTTP/1.1 で中継する常駐 CLI
+//
+// 接続ごとの流れ: 受け付け（上限の判定）→ TLS 1.3 ハンドシェイク（全体の期限つき）→ 上流へ接続（期限つき）→
+// PROXY v2 ヘッダーを 1 回だけ送る → 双方向の中継（HTTP は解釈しない）→ close_notify などで終了。
+// 鍵の素（X25519・P-256 の一時鍵、サーバー乱数）は接続ごとに std.os.random で作る（固定値は使わない）。
+// 既知の制約: ハンドシェイク後にクライアントから届くハンドシェイクレコード（KeyUpdate など）は未対応で、致命的アラートで閉じる。
+// 上流の書き込み側だけを閉じる操作が標準ライブラリに無いため、クライアントの close_notify では上流接続を閉じる。
+
+pub enum RelayEvent {
+  FromClient(Bytes),
+  FromUpstream(Bytes),
+  ClientFailed,
+  UpstreamFailed,
+  Idle,
+}
+
+pub struct ServeContext {
+  store: CertificateStore,
+  upstream: UpstreamConfig,
+  limits: ShieldLimits,
+}
+
+pub struct Established {
+  sni: Option<String>,
+  rx: RecordProtection,
+  tx: RecordProtection,
+  pending: Bytes,
+}
+
+pub enum Handshaken {
+  Done(Established),
+  Failed(RelayResultClassification),
+}
+
+fn read_text_file(path: &String, limit: Int, check_mode: Bool) -> Result<String, Int>
+  intent "ファイルを symlink を追わずに開き、上限つきで読む（秘密鍵は権限 0o077 を拒否）。失敗は番号だけで返し、パスや内容は出さない"
+  requires none
+  ensures none
+  effects fs
+{
+  let p = Path.new(&path);
+  let name = p.file_name().ok_or(1)?;
+  let parent = p.parent().unwrap_or(Path.new(&"."));
+  let dir_path = match parent.is_empty() {
+    true => Path.new(&"."),
+    false => parent,
+  };
+  let d = fs.open_dir(&dir_path).map_err(|e| 2)?;
+  let ro = fs.open_options().read(true).follow_symlinks(false);
+  let opened = d.open_file(&Path.new(&name), &ro);
+  let _ = d.close();
+  let f = opened.map_err(|e| 3)?;
+  let mode = f.mode().map_err(|e| 4)?;
+  if mode < 0 {
+    let _ = f.close();
+    return Err(4);
+  }
+  if check_mode {
+    match validate_file_mode(mode) {
+      Err(_) => {
+        let _ = f.close();
+        return Err(5);
+      }
+      Ok(_) => {}
+    }
+  }
+  let size = f.byte_len().map_err(|e| 6)?;
+  if size > limit {
+    let _ = f.close();
+    return Err(7);
+  }
+  let mut buf = Bytes.new();
+  let mut i = 0;
+  while i < size {
+    buf.push(0);
+    i = i + 1;
+  }
+  if size > 0 {
+    let n = f.read_at(&mut buf, 0).map_err(|e| 8)?;
+    if n != size {
+      let _ = f.close();
+      return Err(8);
+    }
+  }
+  let _ = f.close();
+  return buf.to_string_utf8().map_err(|e| 9);
+}
+
+fn random_secret(n: Int) -> Option<Secret>
+  intent "OS の乱数から n バイトの秘密を作る"
+  requires none
+  ensures none
+  effects random
+{
+  return match random.bytes(n) {
+    None => None,
+    Some(b) => Some(Secret.from_bytes(b)),
+  };
+}
+
+fn fresh_x25519() -> Option<X25519PrivateKey>
+  intent "接続ごとの X25519 一時鍵を乱数から作る"
+  requires none
+  ensures none
+  effects random
+{
+  return match random_secret(32) {
+    None => None,
+    Some(sec) => match X25519PrivateKey.from_secret(sec) {
+      Ok(k) => Some(k),
+      Err(_) => None,
+    },
+  };
+}
+
+fn fresh_p256() -> Option<EcdhP256PrivateKey>
+  intent "接続ごとの P-256 一時鍵を乱数から作る（スカラーが範囲外なら引き直す）"
+  requires none
+  ensures none
+  effects random
+{
+  let mut tries = 0;
+  while tries < 8 {
+    match random_secret(32) {
+      None => {
+        return None;
+      }
+      Some(sec) => {
+        match EcdhP256PrivateKey.from_secret(sec) {
+          Ok(k) => {
+            return Some(k);
+          }
+          Err(_) => {}
+        }
+      }
+    }
+    tries = tries + 1;
+  }
+  return None;
+}
+
+fn take_record(buf: &Bytes) -> Option<(Bytes, Bytes)>
+  intent "バッファの先頭から完全な TLS レコード 1 つを切り出す（足りなければ None）。(レコード, 残り)"
+  requires none
+  ensures none
+  effects none
+{
+  let blen = buf.byte_len();
+  if blen < 5 {
+    return None;
+  }
+  let total = 5 + buf.get(3).unwrap_or(0) * 256 + buf.get(4).unwrap_or(0);
+  if blen < total {
+    return None;
+  }
+  let rec = buf.slice(0, total).unwrap_or(Bytes.new());
+  let rest = buf.slice(total, blen).unwrap_or(Bytes.new());
+  return Some((rec, rest));
+}
+
+fn read_more(st: &TcpStream, buf: &mut Bytes) -> Bool
+  intent "ソケットから読み足す。相手の終了（EOF）や失敗なら false"
+  requires none
+  ensures none
+  effects net.server, task.suspend
+{
+  match st.read(4096) {
+    Err(_) => {
+      return false;
+    }
+    Ok(chunk) => {
+      if chunk.byte_len() == 0 {
+        return false;
+      }
+      buf.extend(&chunk);
+      return true;
+    }
+  }
+}
+
+fn read_handshake_record(st: &TcpStream, prev: Bytes) -> Option<(Bytes, Bytes)>
+  intent "ハンドシェイク中に完全な 1 レコードを読む（レコード長は 16 KiB + 256 まで）"
+  requires none
+  ensures none
+  effects net.server, task.suspend
+{
+  let mut buf = prev;
+  while true {
+    if buf.byte_len() >= 5 {
+      let total = 5 + buf.get(3).unwrap_or(0) * 256 + buf.get(4).unwrap_or(0);
+      if total > 5 + 16384 + 256 {
+        return None;
+      }
+    }
+    match take_record(&buf) {
+      Some(pair) => {
+        return Some(pair);
+      }
+      None => {}
+    }
+    if !read_more(&st, &mut buf) {
+      return None;
+    }
+  }
+  return None;
+}
+
+fn write_all_records(st: &TcpStream, recs: &List<Bytes>) -> Bool
+  intent "レコードの並びを順に書く"
+  requires none
+  ensures none
+  effects net.server, task.suspend
+{
+  let mut i = 0;
+  while i < recs.len() {
+    match recs.get(i) {
+      Some(r) => {
+        match st.write_all(&r) {
+          Ok(_) => {}
+          Err(_) => {
+            return false;
+          }
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn acquire_crypto(tracker: &Lock<RelayTracker>, limits: &ShieldLimits) -> Bool
+  intent "鍵交換と署名の同時計算の枠を取る（空くまで少しずつ待つ。全体はハンドシェイクの期限で打ち切られる）"
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  while true {
+    let mut got = false;
+    match tracker.acquire() {
+      Err(_) => {
+        return false;
+      }
+      Ok(g0) => {
+        let mut g = g0;
+        let t = g.get_mut();
+        got = tracker_try_acquire_crypto(&mut t, &limits);
+      }
+    }
+    if got {
+      return true;
+    }
+    task.sleep(5);
+  }
+  return false;
+}
+
+fn release_crypto(tracker: &Lock<RelayTracker>)
+  intent "暗号計算の枠を返す"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match tracker.acquire() {
+    Err(_) => {}
+    Ok(g0) => {
+      let mut g = g0;
+      let t = g.get_mut();
+      tracker_release_crypto(&mut t);
+    }
+  }
+}
+
+fn handshake(st: &TcpStream, store: &CertificateStore, tracker: &Lock<RelayTracker>, limits: &ShieldLimits) -> Handshaken
+  intent "TLS 1.3 ハンドシェイクを終え、通信用の保護状態・SNI・先読み済みのバイト列を返す。失敗は結果の分類で返す"
+  requires none
+  ensures none
+  effects clock, net.server, random, task.share, task.suspend
+{
+  match read_handshake_record(&st, Bytes.new()) {
+    None => {
+      return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+    }
+    Some((ch_rec, rem1)) => {
+      let ch_msg = ch_rec.slice(5, ch_rec.byte_len()).unwrap_or(Bytes.new());
+      match parse_client_hello(&ch_msg) {
+        Err(_) => {
+          let _ = st.write_all(&build_plaintext_fatal_alert_record(&AlertDescription.DecodeError));
+          return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+        }
+        Ok(ch_parsed) => {
+          let raw_sni = match client_hello_server_name(&ch_parsed) {
+            Some(ServerName.Valid(s)) => Some(s),
+            _ => None,
+          };
+          match select_certificate_for_sni(&store, &raw_sni) {
+            Err(alert) => {
+              let _ = st.write_all(&build_plaintext_fatal_alert_record(&alert));
+              return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+            }
+            Ok(idx) => {
+              match store.bundles.get(idx) {
+                None => {
+                  return Handshaken.Failed(RelayResultClassification.UpstreamInternalError);
+                }
+                Some(bundle) => {
+                  let mut session = create_session_for_bundle(&bundle);
+                  match fresh_p256() {
+                    None => {
+                      return Handshaken.Failed(RelayResultClassification.UpstreamInternalError);
+                    }
+                    Some(pk) => {
+                      handshake_set_p256_key(&mut session, pk);
+                    }
+                  }
+                  let s_rand = random.bytes(32).unwrap_or(Bytes.new());
+                  let xk = fresh_x25519();
+                  if xk.is_none() || s_rand.byte_len() != 32 {
+                    return Handshaken.Failed(RelayResultClassification.UpstreamInternalError);
+                  }
+                  if !acquire_crypto(&tracker, &limits) {
+                    return Handshaken.Failed(RelayResultClassification.LimitExceeded);
+                  }
+                  let mut flight_recs = List.new();
+                  let mut hello_ok = false;
+                  match xk {
+                    Some(x) => {
+                      match handle_client_hello_explicit(&mut session, &ch_msg, &s_rand, &x) {
+                        Ok(flight) => {
+                          flight_recs = flight_records(&flight);
+                          hello_ok = true;
+                        }
+                        Err(_) => {}
+                      }
+                    }
+                    None => {}
+                  }
+                  release_crypto(&tracker);
+                  if !hello_ok {
+                    let _ = st.write_all(&build_plaintext_fatal_alert_record(&AlertDescription.HandshakeFailure));
+                    return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+                  }
+                  if !write_all_records(&st, &flight_recs) {
+                    return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+                  }
+                  let mut cur = rem1;
+                  let mut connected = false;
+                  while !connected {
+                    match read_handshake_record(&st, cur) {
+                      None => {
+                        return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+                      }
+                      Some((rec, rest)) => {
+                        cur = rest;
+                        match handle_client_record(&mut session, &rec) {
+                          Err(_) => {
+                            let _ = st.write_all(&build_plaintext_fatal_alert_record(&AlertDescription.UnexpectedMessage));
+                            return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+                          }
+                          Ok(more) => {
+                            match more {
+                              Some(extra) => {
+                                if !write_all_records(&st, &flight_records(&extra)) {
+                                  return Handshaken.Failed(RelayResultClassification.ClientTruncated);
+                                }
+                              }
+                              None => {}
+                            }
+                            match handshake_phase(&session) {
+                              HandshakePhase.Connected => {
+                                connected = true;
+                              }
+                              _ => {}
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                  match handshake_server_app_protection(&session) {
+                    None => {
+                      return Handshaken.Failed(RelayResultClassification.UpstreamInternalError);
+                    }
+                    Some(tx) => {
+                      match handshake_client_app_protection(&session) {
+                        None => {
+                          return Handshaken.Failed(RelayResultClassification.UpstreamInternalError);
+                        }
+                        Some(rx) => {
+                          let sni = match raw_sni {
+                            Some(s) => Some(sanitize_sni_for_log(&s)),
+                            None => None,
+                          };
+                          return Handshaken.Done(Established { sni: sni, rx: rx, tx: tx, pending: cur });
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn proxy_endpoint(st: &TcpStream) -> ProxyEndpoint
+  intent "クライアントと待ち受けのアドレスから PROXY v2 の端点を作る（IPv4・IPv6 以外や取れないときは UNSPEC）"
+  requires none
+  ensures none
+  effects net.server
+{
+  match st.peer_addr() {
+    Err(_) => {
+      return ProxyEndpoint.Unspec;
+    }
+    Ok((peer_ip, peer_port)) => {
+      match st.local_addr() {
+        Err(_) => {
+          return ProxyEndpoint.Unspec;
+        }
+        Ok((local_ip, local_port)) => {
+          match parse_ipv4_octets(&peer_ip) {
+            Some(s) => {
+              match parse_ipv4_octets(&local_ip) {
+                Some(d) => {
+                  return ProxyEndpoint.IPv4(new_ipv4(int_at(&s, 0), int_at(&s, 1), int_at(&s, 2), int_at(&s, 3)), peer_port, new_ipv4(int_at(&d, 0), int_at(&d, 1), int_at(&d, 2), int_at(&d, 3)), local_port);
+                }
+                None => {}
+              }
+            }
+            None => {}
+          }
+          match parse_ipv6_hextets(&peer_ip) {
+            Some(s6) => {
+              match parse_ipv6_hextets(&local_ip) {
+                Some(d6) => {
+                  return ProxyEndpoint.IPv6(hextets_bytes(&s6), peer_port, hextets_bytes(&d6), local_port);
+                }
+                None => {}
+              }
+            }
+            None => {}
+          }
+          return ProxyEndpoint.Unspec;
+        }
+      }
+    }
+  }
+}
+
+fn int_at(items: &List<Int>, i: Int) -> Int
+  intent "整数の一覧の i 番目（範囲外は 0）"
+  requires none
+  ensures none
+  effects none
+{
+  return match items.get(i) {
+    Some(v) => v,
+    None => 0,
+  };
+}
+
+fn hextets_bytes(h: &List<Int>) -> Bytes
+  intent "8 個の 16 ビット値を 16 バイトにする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.with_capacity(16);
+  let mut i = 0;
+  while i < 8 {
+    let v = int_at(&h, i);
+    out.push(v / 256);
+    out.push(v % 256);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn send_sealed(st: &TcpStream, tx: &mut RecordProtection, data: &Bytes, write_ms: Int) -> Bool
+  intent "平文を 16 KiB ずつ暗号化して書く（書き込み期限つき）。失敗は false"
+  requires none
+  ensures none
+  effects clock, net.server, task.spawn, task.suspend
+{
+  let max = max_plain_record_payload();
+  let total = data.byte_len();
+  let mut off = 0;
+  while off < total {
+    let mut end = off + max;
+    if end > total {
+      end = total;
+    }
+    let part = data.slice(off, end).unwrap_or(Bytes.new());
+    match seal_record(&mut tx, &ContentType.ApplicationData, &part, 0) {
+      Err(_) => {
+        return false;
+      }
+      Ok(sealed) => {
+        match task.timeout(write_ms, || st.write_all(&sealed)) {
+          Some(Ok(_)) => {}
+          _ => {
+            return false;
+          }
+        }
+      }
+    }
+    off = end;
+  }
+  return true;
+}
+
+fn finish_with_close_notify(st: &TcpStream, tx: &mut RecordProtection, write_ms: Int)
+  intent "暗号化 close_notify を送って書き込み側を閉じる"
+  requires none
+  ensures none
+  effects clock, net.server, task.spawn, task.suspend
+{
+  match build_close_notify_record(&mut tx) {
+    Ok(rec) => {
+      let _ = task.timeout(write_ms, || st.write_all(&rec));
+    }
+    Err(_) => {}
+  }
+  let _ = st.shutdown();
+}
+
+fn finish_with_internal_error(st: &TcpStream, tx: &mut RecordProtection, write_ms: Int)
+  intent "close_notify なしで致命的アラート internal_error を送って閉じる（上流の異常終了。決定 5.3）"
+  requires none
+  ensures none
+  effects clock, net.server, task.spawn, task.suspend
+{
+  match build_fatal_alert_record(&mut tx, &AlertDescription.InternalError) {
+    Ok(rec) => {
+      let _ = task.timeout(write_ms, || st.write_all(&rec));
+    }
+    Err(_) => {}
+  }
+  let _ = st.shutdown();
+}
+
+fn relay_loop(st: &TcpStream, up: &mut TcpClient, est: &mut Established, limits: &ShieldLimits) -> RelayResultClassification
+  intent "TLS 側と上流の双方向を中継する。先に読めた側を処理し、アイドル期限で打ち切る。HTTP は解釈しない"
+  requires none
+  ensures none
+  effects clock, net, task.spawn, task.suspend
+{
+  let idle_ms = limits.idle_timeout_secs * 1000;
+  let write_ms = limits.write_timeout_secs * 1000;
+  let mut inbuf = est.pending.clone();
+  while true {
+    // 先に、溜まっている完全なレコードを全部処理する
+    let mut more = true;
+    while more {
+      more = false;
+      if inbuf.byte_len() >= 5 {
+        let total = 5 + inbuf.get(3).unwrap_or(0) * 256 + inbuf.get(4).unwrap_or(0);
+        if total > 5 + 16384 + 256 {
+          finish_with_internal_error(&st, &mut est.tx, write_ms);
+          return RelayResultClassification.ClientTruncated;
+        }
+      }
+      match take_record(&inbuf) {
+        None => {}
+        Some((rec, rest)) => {
+          inbuf = rest;
+          more = true;
+          match open_record(&mut est.rx, &rec) {
+            Err(_) => {
+              finish_with_internal_error(&st, &mut est.tx, write_ms);
+              return RelayResultClassification.ClientTruncated;
+            }
+            Ok(out) => {
+              match open_outcome_content_type(&out) {
+                ContentType.ApplicationData => {
+                  let plain = open_outcome_plaintext(&out);
+                  if plain.byte_len() > 0 {
+                    match task.timeout(write_ms, || up.write_all(&plain)) {
+                      Some(Ok(_)) => {}
+                      _ => {
+                        finish_with_internal_error(&st, &mut est.tx, write_ms);
+                        return RelayResultClassification.UpstreamInternalError;
+                      }
+                    }
+                  }
+                }
+                ContentType.Alert => {
+                  // クライアントの close_notify（または致命的アラート）。上流を閉じ、こちらも close_notify で終える
+                  finish_with_close_notify(&st, &mut est.tx, write_ms);
+                  return RelayResultClassification.ClientNormalClosed;
+                }
+                _ => {
+                  finish_with_internal_error(&st, &mut est.tx, write_ms);
+                  return RelayResultClassification.ClientTruncated;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let mut gs = List.new();
+    gs.push(|| match st.read(16384) {
+      Ok(b) => RelayEvent.FromClient(b),
+      Err(_) => RelayEvent.ClientFailed,
+    });
+    gs.push(|| match up.read(16384) {
+      Ok(b) => RelayEvent.FromUpstream(b),
+      Err(_) => RelayEvent.UpstreamFailed,
+    });
+    gs.push(|| {
+      task.sleep(idle_ms);
+      return RelayEvent.Idle;
+    });
+    let ev = task.race(gs);
+    match ev {
+      RelayEvent.Idle => {
+        finish_with_close_notify(&st, &mut est.tx, write_ms);
+        return RelayResultClassification.TimeoutExpired;
+      }
+      RelayEvent.FromClient(b) => {
+        if b.byte_len() == 0 {
+          return RelayResultClassification.ClientTruncated;
+        }
+        inbuf.extend(&b);
+        if inbuf.byte_len() > 65536 {
+          finish_with_internal_error(&st, &mut est.tx, write_ms);
+          return RelayResultClassification.LimitExceeded;
+        }
+      }
+      RelayEvent.ClientFailed => {
+        return RelayResultClassification.ClientTruncated;
+      }
+      RelayEvent.FromUpstream(b) => {
+        if b.byte_len() == 0 {
+          finish_with_close_notify(&st, &mut est.tx, write_ms);
+          return RelayResultClassification.HandshakeSuccess;
+        }
+        if !send_sealed(&st, &mut est.tx, &b, write_ms) {
+          return RelayResultClassification.TimeoutExpired;
+        }
+      }
+      RelayEvent.UpstreamFailed => {
+        finish_with_internal_error(&st, &mut est.tx, write_ms);
+        return RelayResultClassification.UpstreamInternalError;
+      }
+    }
+  }
+  return RelayResultClassification.HandshakeSuccess;
+}
+
+fn serve_established(st: &TcpStream, est: &mut Established, up_cfg: &UpstreamConfig, limits: &ShieldLimits) -> RelayResultClassification
+  intent "ハンドシェイク後に上流へ接続し、PROXY v2 ヘッダーを 1 回送って中継する。接続できなければ固定の 502 を返して終える"
+  requires none
+  ensures none
+  effects clock, net, task.spawn, task.suspend
+{
+  let write_ms = limits.write_timeout_secs * 1000;
+  let connect_ms = limits.upstream_connect_timeout_secs * 1000;
+  let host = up_cfg.host.clone();
+  let port = up_cfg.port;
+  let connected = task.timeout(connect_ms, || net.connect(&host, port));
+  let mut conn = None;
+  match connected {
+    Some(Ok(c)) => {
+      conn = Some(c);
+    }
+    _ => {}
+  }
+  match conn {
+    None => {
+      let _ = send_sealed(&st, &mut est.tx, &build_502_bad_gateway_response(), write_ms);
+      finish_with_close_notify(&st, &mut est.tx, write_ms);
+      return RelayResultClassification.BadGateway502;
+    }
+    Some(c0) => {
+      let mut up = c0;
+      let endpoint = proxy_endpoint(&st);
+      match build_proxy_v2_header(&endpoint, &est.sni) {
+        Err(_) => {
+          finish_with_internal_error(&st, &mut est.tx, write_ms);
+          return RelayResultClassification.UpstreamInternalError;
+        }
+        Ok(header) => {
+          match task.timeout(write_ms, || up.write_all(&header)) {
+            Some(Ok(_)) => {}
+            _ => {
+              let _ = send_sealed(&st, &mut est.tx, &build_502_bad_gateway_response(), write_ms);
+              finish_with_close_notify(&st, &mut est.tx, write_ms);
+              return RelayResultClassification.BadGateway502;
+            }
+          }
+        }
+      }
+      return relay_loop(&st, &mut up, &mut est, &limits);
+    }
+  }
+}
+
+fn push_decimal(out: &mut Bytes, v: Int)
+  intent "非負の整数を 10 進の文字として末尾に足す"
+  requires none
+  ensures none
+  effects none
+{
+  if v >= 10 {
+    push_decimal(&mut out, v / 10);
+  }
+  out.push(48 + v % 10);
+}
+
+fn peer_text(st: &TcpStream) -> String
+  intent "接続元を ip:port（IPv6 は [ip]:port）の文字列にする。取れなければ unknown"
+  requires none
+  ensures none
+  effects net.server
+{
+  match st.peer_addr() {
+    Err(_) => {
+      return "unknown";
+    }
+    Ok((ip, port)) => {
+      let mut out = Bytes.new();
+      let v6 = parse_ipv6_hextets(&ip).is_some();
+      if v6 {
+        out.push(91);
+      }
+      out.extend(&ip.as_bytes());
+      if v6 {
+        out.push(93);
+      }
+      out.push(58);
+      push_decimal(&mut out, port);
+      return out.to_string_utf8().unwrap_or("unknown");
+    }
+  }
+}
+
+fn track_accept(tracker: &Lock<RelayTracker>, limits: &ShieldLimits, peer: &String) -> Bool
+  intent "共有のトラッカーで受け付けの可否を判定する（上限を超えれば false）"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match tracker.acquire() {
+    Err(_) => {
+      return false;
+    }
+    Ok(g0) => {
+      let mut g = g0;
+      let t = g.get_mut();
+      return match tracker_try_accept(&mut t, &limits, &peer) {
+        Ok(_) => true,
+        Err(_) => false,
+      };
+    }
+  }
+}
+
+fn track_handshake_done(tracker: &Lock<RelayTracker>, peer: &String)
+  intent "ハンドシェイクの完了をトラッカーに記録する"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match tracker.acquire() {
+    Err(_) => {}
+    Ok(g0) => {
+      let mut g = g0;
+      let t = g.get_mut();
+      tracker_handshake_finished(&mut t, &peer);
+    }
+  }
+}
+
+fn track_closed(tracker: &Lock<RelayTracker>, peer: &String, was_handshaking: Bool)
+  intent "接続の終了をトラッカーに記録する"
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  match tracker.acquire() {
+    Err(_) => {}
+    Ok(g0) => {
+      let mut g = g0;
+      let t = g.get_mut();
+      tracker_connection_closed(&mut t, &peer, was_handshaking);
+    }
+  }
+}
+
+fn handle_connection(st: &TcpStream, store: &CertificateStore, tracker: &Lock<RelayTracker>, up_cfg: &UpstreamConfig, limits: &ShieldLimits)
+  intent "1 接続を最後まで処理し、秘密を含まない 1 行のログを出す"
+  requires none
+  ensures none
+  effects clock, console, net, random, task
+{
+  let peer = peer_text(&st);
+  let key = extract_source_key(&peer);
+  if !track_accept(&tracker, &limits, &key) {
+    console.log(&format_relay_log(&peer, &None, &RelayResultClassification.LimitExceeded));
+    let _ = st.shutdown();
+    return;
+  }
+  let hs_ms = limits.handshake_timeout_secs * 1000;
+  let hs = task.timeout(hs_ms, || handshake(&st, &store, &tracker, &limits));
+  let mut outcome = RelayResultClassification.TimeoutExpired;
+  let mut sni = None;
+  let mut handshaking = true;
+  match hs {
+    None => {
+      let _ = st.write_all(&build_plaintext_fatal_alert_record(&AlertDescription.InternalError));
+      let _ = st.shutdown();
+    }
+    Some(Handshaken.Failed(c)) => {
+      outcome = c;
+      let _ = st.shutdown();
+    }
+    Some(Handshaken.Done(e0)) => {
+      let mut est = e0;
+      track_handshake_done(&tracker, &key);
+      handshaking = false;
+      sni = est.sni.clone();
+      outcome = serve_established(&st, &mut est, &up_cfg, &limits);
+    }
+  }
+  track_closed(&tracker, &key, handshaking);
+  console.log(&format_relay_log(&peer, &sni, &outcome));
+}
+
+fn load_store(cfg: &RelayCliConfig) -> Result<CertificateStore, String>
+  intent "証明書チェーンと秘密鍵を読み、検証して証明書の格納庫を作る（失敗の文に、パスや内容は載せない）"
+  requires none
+  ensures none
+  effects clock, fs
+{
+  let cert_text = read_text_file(&cfg.cert_path, max_cert_file_size(), false).map_err(|e| "証明書ファイルを読めません")?;
+  let key_text = read_text_file(&cfg.key_path, max_cert_file_size(), true).map_err(|e| "秘密鍵ファイルを読めません（存在・symlink・権限 0o077・大きさを確認）")?;
+  let now = clock.unix_seconds();
+  let bundle = load_bundle_from_pem_text(&cert_text, &key_text, &cfg.names, now).map_err(|e| "証明書・秘密鍵の検証に失敗しました（形式・期限・名前・鍵の対応）")?;
+  let mut bundles = List.new();
+  bundles.push(bundle);
+  return new_certificate_store(bundles, None).map_err(|e| "証明書の格納庫を作れません");
+}
+
+fn serve(cfg: RelayCliConfig, store: CertificateStore) -> Int
+  intent "待ち受けを開始し、接続ごとのタスクで中継する（常駐）"
+  requires none
+  ensures none
+  effects clock, console, net, random, task
+{
+  let limits = cfg.limits.clone();
+  let backlog = 128;
+  let host = cfg.listen.host.clone();
+  match net.listen(&host, cfg.listen.port, backlog) {
+    Err(_) => {
+      console.log(&"shield-relay: 待ち受けできません（--listen を確認）");
+      return 3;
+    }
+    Ok(listener) => {
+      console.log(&"shield-relay: 待ち受けを開始しました");
+      let tracker = Lock.new(new_relay_tracker());
+      let shared = SyncShared.new(ServeContext { store: store, upstream: cfg.upstream.clone(), limits: limits.clone() });
+      return task.roots(limits.max_connections, |g| {
+        while true {
+          let slot = g.reserve();
+          match listener.accept() {
+            Ok(stream) => {
+              let tracker_c = tracker.clone();
+              let shared_c = shared.clone();
+              slot.start(stream, move |s| {
+                let ctx = shared_c.borrow();
+                handle_connection(&s, &ctx.store, &tracker_c, &ctx.upstream, &ctx.limits);
+              }, move |s| {
+                let _ = s.shutdown();
+              });
+            }
+            Err(_) => {}
+          }
+        }
+        return 0;
+      });
+    }
+  }
+}
+
+fn run(args: &List<String>) -> Int
+  intent "起動引数を解釈し（不正なら 2）、証明書を読み（失敗なら 4）、常駐の TLS 1.3 終端・中継を始める。戻りは終了コード"
+  requires none
+  ensures none
+  effects clock, console, fs, net, random, task
+{
+  match parse_relay_args(&args) {
+    Err(msg) => {
+      console.log(&msg);
+      return 2;
+    }
+    Ok(cfg) => {
+      match load_store(&cfg) {
+        Err(msg) => {
+          console.log(&msg);
+          return 4;
+        }
+        Ok(store) => {
+          return serve(cfg, store);
+        }
+      }
+    }
+  }
+}
+
+pub fn main(args: List<String>) -> Int
+  intent "入口。引数の一覧は 1 つの角括弧リストで渡す（`[--listen,127.0.0.1:8443,...]`）。終了コードでプロセスを終える"
+  requires none
+  ensures none
+  effects clock, console, fs, net, process, random, task
+{
+  let code = run(&args);
+  process.exit(code);
+  return code;
+}

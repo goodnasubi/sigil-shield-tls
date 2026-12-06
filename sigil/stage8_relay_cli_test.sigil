@@ -1,0 +1,319 @@
+module stage8_relay_cli_test
+  targets server
+  trust none
+
+use shield_relay_cli.parse_decimal;
+use shield_relay_cli.parse_host_port;
+use shield_relay_cli.parse_relay_args;
+
+// Issue #24: 常駐中継 CLI の引数解釈（ADR 0063 決定 3・決定 4.5）
+
+fn base_args() -> List<String>
+  intent "必須の引数だけの一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut a = List.new();
+  a.push("--listen=127.0.0.1:8443");
+  a.push("--upstream=127.0.0.1:8080");
+  a.push("--cert=/etc/shield/chain.pem");
+  a.push("--key");
+  a.push("/etc/shield/key.pem");
+  a.push("--name=example.com");
+  return a;
+}
+
+fn rejects(args: &List<String>) -> Bool
+  intent "解釈が拒否されるか"
+  requires none
+  ensures none
+  effects none
+{
+  return match parse_relay_args(&args) {
+    Err(_) => true,
+    Ok(_) => false,
+  };
+}
+
+fn with_extra(extra: &String) -> List<String>
+  intent "必須の引数に 1 つ足した一覧"
+  requires none
+  ensures none
+  effects none
+{
+  let mut a = base_args();
+  a.push(extra.clone());
+  return a;
+}
+
+fn without_prefix(prefix: &String) -> List<String>
+  intent "必須の引数から、先頭が prefix の引数を除いた一覧（値を別要素で渡す --key / 値 の組は除外しない）"
+  requires none
+  ensures none
+  effects none
+{
+  let all = base_args();
+  let mut out = List.new();
+  let pb = prefix.as_bytes();
+  let mut i = 0;
+  while i < all.len() {
+    let mut t = "";
+    match all.get(i) {
+      Some(v) => {
+        t = v.clone();
+      }
+      None => {}
+    }
+    let tb = t.as_bytes();
+    let mut same = tb.byte_len() >= pb.byte_len();
+    let mut k = 0;
+    while same && k < pb.byte_len() {
+      if tb.get(k).unwrap_or(0) != pb.get(k).unwrap_or(1) {
+        same = false;
+      }
+      k = k + 1;
+    }
+    if !same {
+      out.push(t);
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn test_decimal_and_host_port() -> Int
+  intent "数値と HOST:PORT の分解"
+  requires none
+  ensures none
+  effects none
+{
+  if parse_decimal(&"8443").unwrap_or(0 - 1) != 8443 {
+    return 1;
+  }
+  if parse_decimal(&"").is_some() || parse_decimal(&"12a").is_some() || parse_decimal(&"-1").is_some() || parse_decimal(&"1234567890").is_some() {
+    return 2;
+  }
+  match parse_host_port(&"127.0.0.1:8443") {
+    None => {
+      return 3;
+    }
+    Some((h, p)) => {
+      if h != "127.0.0.1" || p != 8443 {
+        return 4;
+      }
+    }
+  }
+  match parse_host_port(&"[::1]:9000") {
+    None => {
+      return 5;
+    }
+    Some((h, p)) => {
+      if h != "::1" || p != 9000 {
+        return 6;
+      }
+    }
+  }
+  if parse_host_port(&"::1:9000").is_some() || parse_host_port(&"127.0.0.1").is_some() || parse_host_port(&"127.0.0.1:").is_some() || parse_host_port(&":80").is_some() || parse_host_port(&"[::1:80").is_some() {
+    return 7;
+  }
+  return 0;
+}
+
+fn test_valid_config() -> Int
+  intent "必須の引数だけで既定の上限になり、ほかの値が読まれる"
+  requires none
+  ensures none
+  effects none
+{
+  match parse_relay_args(&base_args()) {
+    Err(_) => {
+      return 10;
+    }
+    Ok(cfg) => {
+      if cfg.listen.host != "127.0.0.1" || cfg.listen.port != 8443 {
+        return 11;
+      }
+      if cfg.upstream.host != "127.0.0.1" || cfg.upstream.port != 8080 || cfg.upstream.allow_non_loopback {
+        return 12;
+      }
+      if cfg.cert_path != "/etc/shield/chain.pem" || cfg.key_path != "/etc/shield/key.pem" {
+        return 13;
+      }
+      if cfg.names.len() != 1 {
+        return 14;
+      }
+      if cfg.limits.max_connections != 1024 || cfg.limits.idle_timeout_secs != 60 {
+        return 15;
+      }
+    }
+  }
+  return 0;
+}
+
+fn test_names_and_limits() -> Int
+  intent "SNI の複数指定と資源上限の指定・範囲外の拒否"
+  requires none
+  ensures none
+  effects none
+{
+  let mut a = with_extra(&"--name=*.example.com");
+  a.push("--max-connections=2048");
+  a.push("--idle-timeout=30");
+  match parse_relay_args(&a) {
+    Err(_) => {
+      return 20;
+    }
+    Ok(cfg) => {
+      if cfg.names.len() != 2 || cfg.limits.max_connections != 2048 || cfg.limits.idle_timeout_secs != 30 {
+        return 21;
+      }
+    }
+  }
+  if !rejects(&with_extra(&"--max-connections=0")) {
+    return 22;
+  }
+  if !rejects(&with_extra(&"--max-connections=65537")) {
+    return 23;
+  }
+  if !rejects(&with_extra(&"--max-connections=abc")) {
+    return 24;
+  }
+  if !rejects(&with_extra(&"--max-connections=-5")) {
+    return 25;
+  }
+  return 0;
+}
+
+fn test_required_missing() -> Int
+  intent "必須の引数が 1 つでも欠けると起動拒否（待ち受けの既定値は無い）"
+  requires none
+  ensures none
+  effects none
+{
+  if !rejects(&without_prefix(&"--listen")) {
+    return 30;
+  }
+  if !rejects(&without_prefix(&"--upstream")) {
+    return 31;
+  }
+  if !rejects(&without_prefix(&"--cert")) {
+    return 32;
+  }
+  if !rejects(&without_prefix(&"--name")) {
+    return 33;
+  }
+  let mut no_key = List.new();
+  no_key.push("--listen=127.0.0.1:8443");
+  no_key.push("--upstream=127.0.0.1:8080");
+  no_key.push("--cert=/c");
+  no_key.push("--name=example.com");
+  if !rejects(&no_key) {
+    return 34;
+  }
+  return 0;
+}
+
+fn test_upstream_rules() -> Int
+  intent "上流は数値 IP のみ。非ループバックは明示の許可が要る（決定 3）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut dns = without_prefix(&"--upstream");
+  dns.push("--upstream=backend.internal:8080");
+  if !rejects(&dns) {
+    return 40;
+  }
+  let mut remote = without_prefix(&"--upstream");
+  remote.push("--upstream=10.0.0.5:8080");
+  if !rejects(&remote) {
+    return 41;
+  }
+  remote.push("--allow-non-loopback-upstream");
+  match parse_relay_args(&remote) {
+    Err(_) => {
+      return 42;
+    }
+    Ok(cfg) => {
+      if !cfg.upstream.allow_non_loopback {
+        return 43;
+      }
+    }
+  }
+  let mut v6 = without_prefix(&"--upstream");
+  v6.push("--upstream=[::1]:8080");
+  if rejects(&v6) {
+    return 44;
+  }
+  let mut zero = without_prefix(&"--upstream");
+  zero.push("--upstream=127.0.0.1:0");
+  if !rejects(&zero) {
+    return 45;
+  }
+  let mut bad_listen = without_prefix(&"--listen");
+  bad_listen.push("--listen=127.0.0.1:70000");
+  if !rejects(&bad_listen) {
+    return 46;
+  }
+  return 0;
+}
+
+fn test_malformed_args() -> Int
+  intent "未知・重複・形の不正な引数は拒否する"
+  requires none
+  ensures none
+  effects none
+{
+  if !rejects(&with_extra(&"--unknown=1")) {
+    return 50;
+  }
+  if !rejects(&with_extra(&"--listen=127.0.0.1:9")) {
+    return 52;
+  }
+  if !rejects(&with_extra(&"positional")) {
+    return 53;
+  }
+  if !rejects(&with_extra(&"--allow-non-loopback-upstream=true")) {
+    return 54;
+  }
+  let mut dangling = base_args();
+  dangling.push("--max-connections");
+  if !rejects(&dangling) {
+    return 55;
+  }
+  return 0;
+}
+
+pub fn main() -> Int
+  intent "段 8（Issue #24）の引数解釈の試験を実行し、失敗した試験の番号を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let r1 = test_decimal_and_host_port();
+  if r1 != 0 {
+    return r1;
+  }
+  let r2 = test_valid_config();
+  if r2 != 0 {
+    return r2;
+  }
+  let r3 = test_names_and_limits();
+  if r3 != 0 {
+    return r3;
+  }
+  let r4 = test_required_missing();
+  if r4 != 0 {
+    return r4;
+  }
+  let r5 = test_upstream_rules();
+  if r5 != 0 {
+    return r5;
+  }
+  let r6 = test_malformed_args();
+  if r6 != 0 {
+    return r6;
+  }
+  return 0;
+}
