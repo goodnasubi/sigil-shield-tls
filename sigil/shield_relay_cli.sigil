@@ -411,7 +411,9 @@ pub fn parse_relay_args(args: &List<String>) -> Result<RelayCliConfig, String>
     }
     li = li + 1;
   }
-  let mut limits = default_limits();
+  // 暗号計算（一時鍵の生成と署名）の同時数の既定は 1。ネイティブの実行はアロケータが全体で 1 つのロックなので、
+  // 2 以上にすると複数の接続の計算が競合して、1 件あたりの CPU 時間が数倍になる（README、Issue #27）。
+  let mut limits = limits_with_max_concurrent_crypto_tasks(&default_limits(), 1);
   match limit_value(&raws, &"max-connections").unwrap_or(None) {
     Some(n) => {
       limits = limits_with_max_connections(&limits, n);

@@ -150,7 +150,7 @@ fn test_valid_config() -> Int
       if cfg.names.len() != 1 {
         return 14;
       }
-      if cfg.limits.max_connections != 1024 || cfg.limits.idle_timeout_secs != 60 {
+      if cfg.limits.max_connections != 1024 || cfg.limits.idle_timeout_secs != 60 || cfg.limits.max_concurrent_crypto_tasks != 1 {
         return 15;
       }
     }
@@ -174,6 +174,19 @@ fn test_names_and_limits() -> Int
     Ok(cfg) => {
       if cfg.names.len() != 2 || cfg.limits.max_connections != 2048 || cfg.limits.idle_timeout_secs != 30 {
         return 21;
+      }
+    }
+  }
+  // 暗号計算の同時数の指定は既定（1）を上書きする
+  let mut c = base_args();
+  c.push("--max-crypto-tasks=2");
+  match parse_relay_args(&c) {
+    Err(_) => {
+      return 26;
+    }
+    Ok(cfg) => {
+      if cfg.limits.max_concurrent_crypto_tasks != 2 {
+        return 27;
       }
     }
   }
