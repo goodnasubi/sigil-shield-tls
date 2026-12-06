@@ -1005,7 +1005,9 @@ fn handle_connection(st: &TcpStream, store: &CertificateStore, tracker: &Lock<Re
   let mut handshaking = true;
   match hs {
     None => {
-      let _ = st.write_all(&build_plaintext_fatal_alert_record(&AlertDescription.InternalError));
+      // 期限切れの後の警告も書き込み期限つきにする（相手が読まず送信バッファが満杯でも、枠を持ち続けない）
+      let alert = build_plaintext_fatal_alert_record(&AlertDescription.InternalError);
+      let _ = task.timeout(limits.write_timeout_secs * 1000, || st.write_all(&alert));
       let _ = st.shutdown();
     }
     Some(Handshaken.Failed(c)) => {
