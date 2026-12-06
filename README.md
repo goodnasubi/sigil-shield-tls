@@ -100,5 +100,7 @@ sigil build --root sigil sigil/shield_relay_server.sigil main -o shield-relay
 - 既知の制約:
   - 標準ライブラリの `TcpClient` には書き込み側だけを閉じる操作が無いため、クライアントの close_notify では上流接続を閉じる（半閉じにはしない）。
   - ハンドシェイク後にクライアントから届くハンドシェイクレコード（KeyUpdate など）は未対応で、致命的アラートで閉じる。
+  - 2 方向の転送は 1 つのループで直列に処理するため、片方向の書き込みが詰まっている間は逆方向の読み取りが止まる（書き込み期限を過ぎると `internal_error` で閉じる）。上流が上り本文を読まないまま早期の応答を返す場合や、双方向ストリーミングには向かない。独立した 2 方向への作り直しは後続の課題。
+  - 同じ送信鍵で送るレコード数が 2^23 に達する前に close_notify で閉じる（KeyUpdate 未対応のため）。
   - 同一プロセス内で複数のハンドシェイクが重なると、ハンドシェイクの CPU 時間が 1 件のときより大きく増える（実測は PR 本文）。同時のハンドシェイクが多い環境では `--handshake-timeout` を延ばす。
-- 試験: `stage8_relay_cli_test`（引数解釈。評価器とネイティブ）と `scripts/test_relay_cli.sh`（curl で終端し、擬似の後段が PROXY v2 ヘッダーと平文 HTTP を受け取ること、480000 バイトの応答の一致、未登録 SNI の拒否、上流不在での固定 502、不正引数の起動拒否）。
+- 試験: `stage8_relay_cli_test`（引数解釈。評価器とネイティブ）と `scripts/test_relay_cli.sh`（curl で終端し、擬似の後段が PROXY v2 ヘッダーと平文 HTTP を受け取ること、480000 バイトの応答の一致、未登録 SNI の拒否、上流不在での固定 502、不正引数の起動拒否、HelloRetryRequest、2 レコードに分かれた ClientHello）。
