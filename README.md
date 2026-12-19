@@ -1,5 +1,12 @@
 # sigil-shield-tls
 
+> **English summary** — A TLS termination component placed in front of Sigil services that listen on plain HTTP, designed per ADR 0063.
+>
+> It does not claim full RFC 8446 (TLS 1.3) compliance: ECDSA P-256 only (no RSA), X25519 and secp256r1 key exchange, no 0-RTT, session resumption, tickets or client certificates.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
+
 TLS 終端部品（平文 HTTP で待ち受ける Sigil 製サービスの前段に配置する TLS 終端）。
 
 設計方針と仕様は [ADR 0063](https://github.com/goodnasubi/sigil/blob/main/docs/decisions/0063-shield-tls.md) に基づく。
